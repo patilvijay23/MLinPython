@@ -58,16 +58,19 @@ def evaluate_ranker(
         start = perf_counter()
         ranked = catalog.eligible_list(user, rank(user), max_k)
         latency = perf_counter() - start
+        new_recommendations = catalog.new_genre_items(user, ranked)
         for k in ks:
             per_user.append({
                 "userId": int(user), "cohort": cohort, "k": k, "target_count": len(relevant),
                 "new_genre_target_count": len(new_targets), "cold_item_target_count": len(cold_targets),
                 "recommendations": ranked[:k], "retrieval_seconds": latency,
+                "new_genre_share": (sum(movie in new_recommendations for movie in ranked[:k]) /
+                                    min(k, len(ranked))) if ranked else None,
                 **ranking_metrics(ranked, relevant, k, catalog, novelty, new_targets, cold_targets),
             })
 
     metrics = ("recall", "precision", "ndcg", "hit_rate", "diversity", "novelty",
-               "new_genre_recall", "cold_item_recall")
+               "new_genre_recall", "new_genre_share", "cold_item_recall")
     summary = []
     for cohort in ("warm", "cold_or_sparse"):
         for k in ks:

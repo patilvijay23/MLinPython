@@ -56,6 +56,8 @@ retrieval:
 
 discovery:
   genres_per_user: 2
+  top_items_per_genre: 5
+  random_seeds: [42, 43, 44]
 
 ranking:
   diversity_reranking_enabled: false
