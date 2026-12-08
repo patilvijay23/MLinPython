@@ -1,4 +1,4 @@
-"""Run the chronological E0 baseline and write local evaluation artifacts."""
+"""Run chronological recommender comparisons and write local evaluation artifacts."""
 
 import argparse
 import csv
@@ -7,7 +7,7 @@ from pathlib import Path
 from statistics import mean, median
 from tempfile import TemporaryDirectory
 from time import perf_counter
-from typing import Any, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 from .data import EvaluationWindow, MOVIE, USER, build_audit, build_evaluation_windows, load_movielens
 from .data_archive import DEFAULT_CONFIG, archive_spec, configured_path, load_config
@@ -23,11 +23,25 @@ def evaluate_popularity(
     window: EvaluationWindow, ks: Sequence[int], alpha: float
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Evaluate a fixed E0 ranking for warm and cold or sparse users separately."""
+    return evaluate_ranker(window, ks, alpha, popularity_ranker)
+
+
+def popularity_ranker(catalog: EvaluationCatalog) -> Callable[[int], Iterable[int]]:
+    """Build the E0 order once per cutoff."""
+    order = popularity_order(catalog)
+    return lambda user: order
+
+
+def evaluate_ranker(
+    window: EvaluationWindow, ks: Sequence[int], alpha: float,
+    build_ranker: Callable[[EvaluationCatalog], Callable[[int], Iterable[int]]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Score a cutoff-only ranker with the shared eligibility rules and cohorts."""
     if not ks or any(type(k) is not int or k < 1 for k in ks) or len(set(ks)) != len(ks):
         raise ValueError("evaluation.k_values must contain distinct positive integers")
     catalog = EvaluationCatalog.from_snapshot(window.snapshot)
     start = perf_counter()
-    order = popularity_order(catalog)
+    rank = build_ranker(catalog)
     build_seconds = perf_counter() - start
     novelty = catalog.novelty_scores(alpha)
     max_k = max(ks)
@@ -38,7 +52,7 @@ def evaluate_popularity(
         new_targets = catalog.new_genre_items(user, relevant)
         cohort = "warm" if targets["warm_user"].iloc[0] else "cold_or_sparse"
         start = perf_counter()
-        ranked = catalog.eligible_list(user, order, max_k)
+        ranked = catalog.eligible_list(user, rank(user), max_k)
         latency = perf_counter() - start
         for k in ks:
             per_user.append({
@@ -75,29 +89,92 @@ def evaluate_popularity(
 
 
 def run_popularity(config_path: Path) -> Path:
-    """Write the E0 run report and per-user rows to the configured results directory."""
+    """Write the E0 metrics and per-user results."""
+    return run_experiment(config_path, "E0")
+
+
+def evaluate_content(
+    window: EvaluationWindow, experiment: str, fields: Sequence[str],
+    config: dict[str, Any], config_path: Path,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Evaluate TF-IDF or frozen MiniLM with precomputed single-user profiles."""
+    from .product_embeddings import dense_items, sparse_items
+    from .retrieval import cosine_order
+    from .user_embeddings import user_profile
+
+    start = perf_counter()
+    if experiment == "E1":
+        vectors = sparse_items(window.snapshot, fields)
+    else:
+        vectors = dense_items(
+            window.snapshot, fields, config["embeddings"]["dense"],
+            configured_path(config_path, config, "artifacts"),
+            configured_path(config_path, config, "model_cache"),
+        )
+    metadata = {**vectors.metadata, "representation_seconds": perf_counter() - start}
+    profile_settings = config["user_profiles"]
+    mode = profile_settings["weighting"] if experiment == "E3" else "uniform"
+
+    def build_ranker(catalog: EvaluationCatalog) -> Callable[[int], Iterable[int]]:
+        fallback = popularity_order(catalog)
+        histories = window.snapshot.positive_ratings.groupby(USER)
+        profiles = {
+            user: user_profile(
+                vectors, history, window.snapshot.cutoff, mode, profile_settings["recency_half_life_days"]
+            )
+            for user, history in histories
+        }
+
+        def rank(user: int) -> Iterable[int]:
+            profile = profiles.get(user)
+            return fallback if profile is None else cosine_order(vectors, profile)
+
+        return rank
+
+    settings = config["evaluation"]
+    summary, users = evaluate_ranker(
+        window, settings["k_values"], settings["popularity_smoothing"], build_ranker,
+    )
+    return metadata, summary, users
+
+
+def run_experiment(config_path: Path, experiment: str) -> Path:
+    """Write one experiment report and per-user rows for both windows."""
     config = load_config(config_path)
     spec = archive_spec(config)
     data = load_movielens(configured_path(config_path, config, "raw") / f"{spec.name}.zip", spec)
     settings = config["evaluation"]
     windows = build_evaluation_windows(data, settings)
     report = build_audit(data, spec, settings, windows)
-    report["experiment"] = "E0"
-    report["timing"] = "One sequential pass, prebuilt order, max configured K, eligibility included"
+    report["experiment"] = experiment
+    report["timing"] = "Sequential pass at max configured K, including ranking and eligibility"
     report["metrics"] = {}
     details = []
     for name, window in windows.items():
-        summary, users = evaluate_popularity(window, settings["k_values"], settings["popularity_smoothing"])
-        report["metrics"][name] = summary
-        details.extend({"window": name, **row} for row in users)
+        if experiment == "E0":
+            summary, users = evaluate_popularity(window, settings["k_values"], settings["popularity_smoothing"])
+            report["metrics"][name] = summary
+            details.extend({"window": name, **row} for row in users)
+            continue
+
+        results_by_variant = {}
+        for variant, fields in config["embeddings"]["metadata_variants"].items():
+            metadata, summary, users = evaluate_content(window, experiment, fields, config, config_path)
+            results_by_variant[variant] = {"representation": metadata, "summary": summary}
+            details.extend({"window": name, "metadata_variant": variant, **row} for row in users)
+        report["metrics"][name] = results_by_variant
+    if experiment != "E0":
+        report["user_profiles"] = (
+            config["user_profiles"] if experiment == "E3" else {"weighting": "uniform"}
+        )
 
     results = configured_path(config_path, config, "results")
     results.mkdir(parents=True, exist_ok=True)
-    output = results / "e0_metrics.json"
+    output = results / f"{experiment.lower()}_metrics.json"
     with TemporaryDirectory(dir=results) as directory:
         staged = Path(directory)
         (staged / output.name).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        user_output = staged / "e0_users.csv"
+        user_output = staged / f"{experiment.lower()}_users.csv"
         with user_output.open("w", encoding="utf-8", newline="") as handle:
             if details:
                 writer = csv.DictWriter(handle, fieldnames=list(details[0]))
@@ -109,15 +186,16 @@ def run_popularity(config_path: Path) -> Path:
 
 
 def main() -> None:
-    """Run the E0 experiment from the command line."""
+    """Run a recommender experiment from the command line."""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--experiment", choices=("E0", "E1", "E2", "E3"), default="E0")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     args = parser.parse_args()
     try:
-        output = run_popularity(args.config)
+        output = run_experiment(args.config, args.experiment)
     except (KeyError, OSError, ValueError) as error:
-        parser.exit(1, f"E0 failed: {error}\n")
-    print(f"Wrote {output} and e0_users.csv")
+        parser.exit(1, f"{args.experiment} failed: {error}\n")
+    print(f"Wrote {output} and {args.experiment.lower()}_users.csv")
 
 
 if __name__ == "__main__":
