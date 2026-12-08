@@ -1,0 +1,61 @@
+# Proposed Phase 0 defaults. Paths are relative to this file.
+seed: 42
+paths:
+  raw: data/raw
+  processed: data/processed
+  artifacts: artifacts
+  model_cache: artifacts/model_cache
+  results: results
+  figures: figures
+
+dataset:
+  name: ml-latest-small
+  archive_url: https://files.grouplens.org/datasets/movielens/ml-latest-small.zip
+  documented_snapshot: "2018-09-26"
+  expected_sha256: null  # Verify and pin the official archive in Phase 1.
+  expected_files: [movies.csv, ratings.csv, tags.csv, links.csv]
+
+evaluation:
+  # Derive inclusive UTC cutoffs at these rating timestamp quantiles.
+  # Use explicit UTC timestamps when reproducing a recorded run.
+  train_end_quantile: 0.70
+  validation_end_quantile: 0.85
+  train_end_utc: null
+  validation_end_utc: null
+  catalog_policy: first_observed_rating_or_tag
+  positive_rating: 4.0
+  min_positive_history: 3
+  k_values: [5, 10, 20]
+  selection_metric: ndcg_at_10
+  popularity_smoothing: 1.0
+
+embeddings:
+  metadata_variants:
+    title_genres: [title, genres]
+    title_genres_tags: [title, genres, tags]
+  default_metadata_variant: title_genres
+  dense:
+    model_id: sentence-transformers/all-MiniLM-L6-v2
+    revision: "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+    expected_dimension: 384
+    batch_size: 64
+    device: cpu
+    l2_normalize: true
+
+user_profiles:
+  weighting: rating_and_recency
+  recency_half_life_days: 365
+  min_genre_interactions: 2
+  max_clusters: 4
+  min_cluster_size: 3
+
+retrieval:
+  dense_backend: exact_cosine
+  candidate_count: 100
+  hnsw_enabled: false
+
+discovery:
+  genres_per_user: 2
+
+ranking:
+  diversity_reranking_enabled: false

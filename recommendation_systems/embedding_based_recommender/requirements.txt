@@ -1,0 +1,16 @@
+# Project environment targets Python 3.12.
+numpy>=1.26.4,<3
+scipy>=1.13,<2
+pandas>=2.2,<3
+scikit-learn>=1.5,<2
+PyYAML>=6.0.2,<7
+
+# Dense embeddings and CPU vector search
+torch>=2.6,<3
+sentence-transformers>=5,<6
+faiss-cpu>=1.11,<2
+
+# Notebooks, plots and tests
+jupyterlab>=4.2,<5
+matplotlib>=3.9,<4
+pytest>=8.3,<10

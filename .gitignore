@@ -137,3 +137,15 @@ dmypy.json
 
 # sparkxgb files
 /pyspark/sparkxgb/
+
+# Embedding-based recommender inputs and generated outputs
+/recommendation_systems/embedding_based_recommender/data/raw/*
+!/recommendation_systems/embedding_based_recommender/data/raw/.gitkeep
+/recommendation_systems/embedding_based_recommender/data/processed/*
+!/recommendation_systems/embedding_based_recommender/data/processed/.gitkeep
+/recommendation_systems/embedding_based_recommender/artifacts/*
+!/recommendation_systems/embedding_based_recommender/artifacts/.gitkeep
+/recommendation_systems/embedding_based_recommender/results/*
+!/recommendation_systems/embedding_based_recommender/results/.gitkeep
+/recommendation_systems/embedding_based_recommender/figures/*
+!/recommendation_systems/embedding_based_recommender/figures/.gitkeep

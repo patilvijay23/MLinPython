@@ -26,6 +26,10 @@ For Spark 2.4.4 based notebooks, see `./pyspark/pyspark_2_4_4`.
 
 For Spark installation process, refer to [this Medium article](https://medium.com/analytics-vidhya/installing-and-using-pyspark-on-windows-machine-59c2d64af76e).
 
+# Projects
+
+ - [Embedding-Based Product Recommender](./recommendation_systems/embedding_based_recommender/README.md): A MovieLens project exploring pre-trained embeddings, multi-interest personalization, and cross-category discovery.
+
 # Pipeline
 ## Planned for immediate future
  - Linear regression
