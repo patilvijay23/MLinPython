@@ -52,10 +52,13 @@ user_profiles:
 retrieval:
   dense_backend: exact_cosine
   candidate_count: 100
-  hnsw_enabled: false
+  filter_genre_interests: false
 
 discovery:
   genres_per_user: 2
 
 ranking:
   diversity_reranking_enabled: false
+  diversity_penalty: 0.15
+  interest_strength_weight: 0.0
+  interest_recency_weight: 0.0

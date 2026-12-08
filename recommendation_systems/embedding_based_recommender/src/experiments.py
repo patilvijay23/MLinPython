@@ -7,11 +7,15 @@ from pathlib import Path
 from statistics import mean, median
 from tempfile import TemporaryDirectory
 from time import perf_counter
-from typing import Any, Callable, Iterable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
 
 from .data import EvaluationWindow, MOVIE, USER, build_audit, build_evaluation_windows, load_movielens
 from .data_archive import DEFAULT_CONFIG, archive_spec, configured_path, load_config
 from .evaluation import EvaluationCatalog, catalog_coverage, ranking_metrics
+
+
+if TYPE_CHECKING:
+    from .product_embeddings import ItemVectors
 
 
 def popularity_order(catalog: EvaluationCatalog) -> list[int]:
@@ -97,7 +101,7 @@ def evaluate_content(
     window: EvaluationWindow, experiment: str, fields: Sequence[str],
     config: dict[str, Any], config_path: Path,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Evaluate TF-IDF or frozen MiniLM with precomputed single-user profiles."""
+    """Evaluate TF-IDF or frozen MiniLM with precomputed user profiles."""
     from .product_embeddings import dense_items, sparse_items
     from .retrieval import cosine_order
     from .user_embeddings import user_profile
@@ -113,9 +117,11 @@ def evaluate_content(
         )
     metadata = {**vectors.metadata, "representation_seconds": perf_counter() - start}
     profile_settings = config["user_profiles"]
-    mode = profile_settings["weighting"] if experiment == "E3" else "uniform"
+    mode = profile_settings["weighting"] if experiment in {"E3", "E4", "E5"} else "uniform"
 
     def build_ranker(catalog: EvaluationCatalog) -> Callable[[int], Iterable[int]]:
+        if experiment in {"E4", "E5"}:
+            return multi_interest_ranker(window, vectors, catalog, experiment, config, metadata)
         fallback = popularity_order(catalog)
         histories = window.snapshot.positive_ratings.groupby(USER)
         profiles = {
@@ -138,7 +144,69 @@ def evaluate_content(
     return metadata, summary, users
 
 
-def run_experiment(config_path: Path, experiment: str) -> Path:
+def multi_interest_ranker(
+    window: EvaluationWindow, vectors: "ItemVectors", catalog: EvaluationCatalog,
+    experiment: str, config: dict[str, Any], metadata: dict[str, Any],
+) -> Callable[[int], Iterable[int]]:
+    """Build an interest ranker whose candidate evidence stays outside the metric layer."""
+    from importlib.metadata import version
+
+    from .ranking import diversify, merge_candidates
+    from .retrieval import DenseIndex
+    from .user_embeddings import multi_interest_profiles
+
+    cutoff = window.snapshot.cutoff
+    strategy = "genre" if experiment == "E4" else "cluster"
+    retrieval, ranking = config["retrieval"], config["ranking"]
+    max_k = max(config["evaluation"]["k_values"])
+    candidate_count = retrieval["candidate_count"]
+    if candidate_count < max_k:
+        raise ValueError("retrieval.candidate_count must be at least the largest evaluation K")
+    backend = retrieval["dense_backend"]
+    start = perf_counter()
+    index = DenseIndex(vectors, backend)
+    metadata.update({
+        "profile_strategy": strategy, "dense_backend": backend,
+        "dense_index_bytes_estimate": index.bytes, "dense_index_build_seconds": perf_counter() - start,
+        "scikit-learn": version("scikit-learn"),
+    })
+    if backend == "faiss_flat":
+        metadata["faiss-cpu"] = version("faiss-cpu")
+    profile_settings = config["user_profiles"]
+    profiles = {
+        user: multi_interest_profiles(vectors, history, cutoff, catalog.genres, strategy,
+                                      profile_settings, config["seed"])
+        for user, history in window.snapshot.positive_ratings.groupby(USER)
+    }
+    metadata["historical_users_with_multiple_interests"] = sum(len(items) > 1 for items in profiles.values())
+    genre_catalog: dict[str, set[int]] = {}
+    if strategy == "genre" and retrieval.get("filter_genre_interests", False):
+        for movie, genres in catalog.genres.items():
+            for genre in genres:
+                genre_catalog.setdefault(genre, set()).add(movie)
+    fallback = popularity_order(catalog)
+
+    def rank(user: int) -> Iterable[int]:
+        interests = profiles.get(user, ())
+        if not interests:
+            return fallback
+        excluded = catalog.seen.get(user, set())
+        candidates = merge_candidates(
+            [(interest, index.search(interest.vector, candidate_count, excluded,
+                                     genre_catalog.get(interest.label))) for interest in interests],
+            cutoff, ranking.get("interest_strength_weight", 0), ranking.get("interest_recency_weight", 0),
+            profile_settings["recency_half_life_days"],
+        )[:candidate_count]
+        if not candidates:
+            return fallback
+        if ranking["diversity_reranking_enabled"]:
+            candidates = diversify(candidates, catalog.genres, max_k, ranking.get("diversity_penalty", 0.15))
+        return [candidate.movie for candidate in candidates]
+
+    return rank
+
+
+def run_experiment(config_path: Path, experiment: str, window_name: str | None = None) -> Path:
     """Write one experiment report and per-user rows for both windows."""
     config = load_config(config_path)
     spec = archive_spec(config)
@@ -151,6 +219,8 @@ def run_experiment(config_path: Path, experiment: str) -> Path:
     report["metrics"] = {}
     details = []
     for name, window in windows.items():
+        if window_name is not None and name != window_name:
+            continue
         if experiment == "E0":
             summary, users = evaluate_popularity(window, settings["k_values"], settings["popularity_smoothing"])
             report["metrics"][name] = summary
@@ -165,16 +235,22 @@ def run_experiment(config_path: Path, experiment: str) -> Path:
         report["metrics"][name] = results_by_variant
     if experiment != "E0":
         report["user_profiles"] = (
-            config["user_profiles"] if experiment == "E3" else {"weighting": "uniform"}
+            config["user_profiles"] if experiment in {"E3", "E4", "E5"} else {"weighting": "uniform"}
         )
 
+    if experiment in {"E4", "E5"}:
+        report["retrieval"] = config["retrieval"]
+        report["ranking"] = config["ranking"]
+        report["seed"] = config["seed"]
+
+    suffix = f"_{window_name}" if window_name else ""
     results = configured_path(config_path, config, "results")
     results.mkdir(parents=True, exist_ok=True)
-    output = results / f"{experiment.lower()}_metrics.json"
+    output = results / f"{experiment.lower()}{suffix}_metrics.json"
     with TemporaryDirectory(dir=results) as directory:
         staged = Path(directory)
         (staged / output.name).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        user_output = staged / f"{experiment.lower()}_users.csv"
+        user_output = staged / f"{experiment.lower()}{suffix}_users.csv"
         with user_output.open("w", encoding="utf-8", newline="") as handle:
             if details:
                 writer = csv.DictWriter(handle, fieldnames=list(details[0]))
@@ -188,14 +264,16 @@ def run_experiment(config_path: Path, experiment: str) -> Path:
 def main() -> None:
     """Run a recommender experiment from the command line."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--experiment", choices=("E0", "E1", "E2", "E3"), default="E0")
+    parser.add_argument("--experiment", choices=("E0", "E1", "E2", "E3", "E4", "E5"), default="E0")
+    parser.add_argument("--window", choices=("validation", "test", "both"))
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     args = parser.parse_args()
     try:
-        output = run_experiment(args.config, args.experiment)
+        window = args.window or ("validation" if args.experiment in {"E4", "E5"} else "both")
+        output = run_experiment(args.config, args.experiment, None if window == "both" else window)
     except (KeyError, OSError, ValueError) as error:
         parser.exit(1, f"{args.experiment} failed: {error}\n")
-    print(f"Wrote {output} and {args.experiment.lower()}_users.csv")
+    print(f"Wrote {output} and {output.name.replace('_metrics.json', '_users.csv')}")
 
 
 if __name__ == "__main__":
